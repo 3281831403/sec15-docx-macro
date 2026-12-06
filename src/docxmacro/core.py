@@ -58,6 +58,8 @@ def _part(value, stage):
         raise Reject(stage)
     if "\\" in text:
         raise Reject(stage)
+    if ".." in text.split("/"):
+        raise Reject(stage)
     return text
 
 
@@ -81,7 +83,10 @@ def resolve_target(source, target):
     """Resolve a relationship target against its source part."""
     base = _part(source, "rels")
     raw = _ascii(target, 1, MAX_TARGET, "rels")
-    candidate = raw
+    if raw.startswith("/"):
+        candidate = raw
+    else:
+        candidate = base.rsplit("/", 1)[0] + "/" + raw
     pieces = []
     for piece in candidate.split("/"):
         if piece in ("", "."):
@@ -125,12 +130,14 @@ def parse_package(package):
     seen = []
     for item in parts:
         name = _part(item, "parts")
+        if name in seen:
+            raise Reject("parts")
         seen.append(name)
     main = package["main"]
     _part(main, "parts")
     if main not in seen:
         raise Reject("parts")
-    if main not in seen:
+    if main not in overrides:
         raise Reject("content_types")
     if overrides[main] not in (CT_DOCX, CT_DOCM):
         raise Reject("content_types")
@@ -149,6 +156,8 @@ def parse_package(package):
         if source not in seen:
             raise Reject("rels")
         identifier = _ascii(raw["id"], 4, 16, "rels")
+        if identifier in used.setdefault(source, []):
+            raise Reject("rels")
         used[source].append(identifier)
         if raw["type"] not in REL_TYPES:
             raise Reject("rels")
@@ -157,6 +166,8 @@ def parse_package(package):
         target = _ascii(raw["target"], 1, MAX_TARGET, "rels")
         if raw["mode"] == "Internal":
             resolved = resolve_target(source, target)
+            if resolved not in seen:
+                raise Reject("rels")
         kept.append(
             {
                 "source": source,
@@ -182,7 +193,7 @@ def content_type_of(package, part):
     if name in state["overrides"]:
         return state["overrides"][name]
     extension = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    return CT_XML
+    return state["defaults"].get(extension, CT_XML)
 
 
 def relationships(package, source):
@@ -201,11 +212,11 @@ def macro_state(package):
         for name in state["parts"]
         if content_type_of(package, name) == CT_VBA
     ]
-    if len(vba) > 1:
+    if vba and main_type != CT_DOCM:
         raise Reject("macro")
     if main_type == CT_DOCM and not vba:
         raise Reject("macro")
-    if main_type == CT_DOCM:
+    if vba:
         targets = {
             resolve_target(state["main"], item["target"])
             for item in state["rels"]
@@ -213,6 +224,9 @@ def macro_state(package):
             and item["type"] == REL_VBA
             and item["mode"] == "Internal"
         }
+        for name in vba:
+            if name not in targets:
+                raise Reject("macro")
     return {
         "macro": bool(vba),
         "vba": vba[0] if vba else None,
@@ -225,7 +239,7 @@ def _reject(stage, reason, policy):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "policy": policy,
         "main_type": "",
         "parts": 0,
@@ -251,9 +265,9 @@ def check_package(package, policy=DEFAULT_POLICY):
     except Reject as exc:
         return _reject(exc.stage, reasons[exc.stage], policy)
     external = [item for item in state["rels"] if item["mode"] == "External"]
-    if policy == "relaxed" and external:
+    if policy == "strict" and external:
         return _reject("policy", "external_policy", policy)
-    if policy != "relaxed":
+    if policy == "relaxed":
         for item in external:
             if item["type"] != REL_HYPERLINK:
                 return _reject("policy", "external_policy", policy)
